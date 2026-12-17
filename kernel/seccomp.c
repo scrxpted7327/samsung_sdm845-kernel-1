@@ -123,8 +123,8 @@ static int seccomp_notify_release(struct inode *inode, struct file *file)
 }
 
 /* The target owns the request until it unlinks it under the mutex. */
-static int seccomp_do_user_notification(struct seccomp_listener *l,
-					const struct seccomp_data *sd)
+static bool seccomp_should_skip(struct seccomp_listener *l,
+				const struct seccomp_data *sd)
 {
 	struct seccomp_request req = { .task = current, .data = sd };
 	int err = -ENOSYS;
@@ -152,12 +152,13 @@ static int seccomp_do_user_notification(struct seccomp_listener *l,
 	mutex_unlock(&l->lock);
 	if (!err) {
 		if (req.resp.flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE)
-			return 0;
+			return false;
 		err = req.resp.error;
 	}
 skip:
-	syscall_set_return_value(current, task_pt_regs(current), err, req.resp.val);
-	return -1;
+	syscall_set_return_value(current, task_pt_regs(current),
+				 err, req.resp.val);
+	return true;
 }
 
 static struct seccomp_request *find_request(struct seccomp_listener *l, u64 id)
@@ -183,7 +184,8 @@ static long seccomp_notify_recv(struct seccomp_listener *l, void __user *buf)
 
 	for (;;) {
 		ret = wait_event_interruptible(l->wait,
-				READ_ONCE(l->pending) || READ_ONCE(l->orphaned));
+				READ_ONCE(l->pending) ||
+				READ_ONCE(l->orphaned));
 		if (ret)
 			return ret;
 		mutex_lock(&l->lock);
@@ -312,7 +314,8 @@ static struct file *init_listener(struct seccomp_filter *filter)
 	init_waitqueue_head(&l->wait);
 	INIT_LIST_HEAD(&l->requests);
 	l->next_id = get_random_u64();
-	file = anon_inode_getfile("seccomp notify", &seccomp_notify_ops, l, O_RDWR);
+	file = anon_inode_getfile("seccomp notify", &seccomp_notify_ops,
+				  l, O_RDWR);
 	if (IS_ERR(file))
 		kfree(l);
 	else
@@ -453,7 +456,8 @@ static u32 seccomp_run_filters(const struct seccomp_data *sd,
 	for (; f; f = f->prev) {
 		u32 cur_ret = BPF_PROG_RUN(f->prog, (void *)sd);
 
-		if ((cur_ret & SECCOMP_RET_ACTION) < (ret & SECCOMP_RET_ACTION)) {
+		if ((cur_ret & SECCOMP_RET_ACTION) <
+		    (ret & SECCOMP_RET_ACTION)) {
 			*match = f;
 			ret = cur_ret;
 		}
@@ -865,10 +869,10 @@ static int __seccomp_filter(int this_syscall, const struct seccomp_data *sd,
 
 	switch (action) {
 	case SECCOMP_RET_USER_NOTIF:
-		/* The 4.9 action mask ignores bit 31. Keep unknown codes fatal. */
+		/* 4.9 masks bit 31. Keep unknown codes fatal. */
 		if (filter_ret & BIT(31))
 			goto kill;
-		if (seccomp_do_user_notification(match->listener, sd))
+		if (seccomp_should_skip(match->listener, sd))
 			goto skip;
 		return 0;
 
@@ -1133,8 +1137,9 @@ static long do_seccomp(unsigned int op, unsigned int flags,
 
 		if (flags)
 			return -EINVAL;
-		return copy_to_user((void __user *)uargs, &sizes, sizeof(sizes)) ?
-			-EFAULT : 0;
+		if (copy_to_user((void __user *)uargs, &sizes, sizeof(sizes)))
+			return -EFAULT;
+		return 0;
 	}
 #endif
 	case SECCOMP_SET_MODE_STRICT:
