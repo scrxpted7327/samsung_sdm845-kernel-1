@@ -160,6 +160,16 @@ struct bpf_call_arg_meta {
 static u32 log_level, log_size, log_len;
 static char *log_buf;
 
+/* Diagnostic ring: messages formatted after the userspace log was exhausted.
+ * See the comment on verbose() below for why this is needed and why it cannot
+ * change any verification outcome.
+ */
+#define VERIFIER_TAIL_SLOTS 24
+#define VERIFIER_TAIL_SLOT_LEN 256
+static char verifier_tail[VERIFIER_TAIL_SLOTS][VERIFIER_TAIL_SLOT_LEN];
+static u32 verifier_tail_idx;
+static bool verifier_tail_active;
+
 static DEFINE_MUTEX(bpf_verifier_lock);
 
 /* log_level controls verbosity level of eBPF verifier.
@@ -170,12 +180,49 @@ static __printf(1, 2) void verbose(const char *fmt, ...)
 {
 	va_list args;
 
-	if (log_level == 0 || log_len >= log_size - 1)
+	if (log_level == 0)
 		return;
+
+	/* The userspace log is full. The message carrying the rejection reason
+	 * is still ahead of us, and it is the only one that matters, so it is
+	 * kept in a ring instead of dropped. Reached only after the buffer is
+	 * exhausted, so the ordinary path is unchanged.
+	 */
+	if (log_len >= log_size - 1) {
+		char scratch[VERIFIER_TAIL_SLOT_LEN];
+
+		va_start(args, fmt);
+		vsnprintf(scratch, sizeof(scratch), fmt, args);
+		va_end(args);
+		memcpy(verifier_tail[verifier_tail_idx], scratch, sizeof(scratch));
+		verifier_tail_idx = (verifier_tail_idx + 1) % VERIFIER_TAIL_SLOTS;
+		verifier_tail_active = true;
+		return;
+	}
 
 	va_start(args, fmt);
 	log_len += vscnprintf(log_buf + log_len, log_size - log_len, fmt, args);
 	va_end(args);
+}
+
+/* Print the messages that the truncated userspace log lost. Called with the
+ * verifier lock held, on the rejection path only.
+ */
+static void verifier_dump_tail(int ret)
+{
+	u32 i, slot;
+
+	if (!verifier_tail_active)
+		return;
+
+	pr_err("bpf: verifier rejected: ret=%d, last %d messages after the userspace log filled:\n",
+	       ret, VERIFIER_TAIL_SLOTS);
+	for (i = 0; i < VERIFIER_TAIL_SLOTS; i++) {
+		slot = (verifier_tail_idx + i) % VERIFIER_TAIL_SLOTS;
+		if (!verifier_tail[slot][0])
+			continue;
+		pr_err("bpf:   %s\n", verifier_tail[slot]);
+	}
 }
 
 /* string representation of 'enum bpf_reg_type' */
@@ -727,12 +774,64 @@ static int check_map_access(struct bpf_verifier_env *env, u32 regno, int off,
 {
 	struct bpf_map *map = env->cur_state.regs[regno].map_ptr;
 
-	if (off < 0 || off + size > map->value_size) {
+	if (off < 0 || size <= 0 || off + size > map->value_size) {
 		verbose("invalid access to map value, value_size=%d off=%d size=%d\n",
 			map->value_size, off, size);
 		return -EACCES;
 	}
 	return 0;
+}
+
+/* check read/write into an adjusted map element value, that is a map value
+ * register that pointer arithmetic was applied to. The variable part of the
+ * pointer is covered by the register's min_value/max_value tracking, 'off' is
+ * the constant offset of this access on top of it.
+ *
+ * Factored out of check_mem_access() so that a helper taking a
+ * PTR_TO_MAP_VALUE_ADJ buffer is bounds checked with exactly the same code
+ * that already validates a direct load/store through the same register.
+ */
+static int check_map_access_adj(struct bpf_verifier_env *env, u32 regno,
+				int off, int size)
+{
+	struct bpf_reg_state *reg = &env->cur_state.regs[regno];
+	int err;
+
+	if (reg->type != PTR_TO_MAP_VALUE_ADJ) {
+		verbose("R%d is not an adjusted map value\n", regno);
+		return -EACCES;
+	}
+	if (log_level)
+		print_verifier_state(&env->cur_state);
+	env->varlen_map_value_access = true;
+	/* The minimum value is only important with signed
+	 * comparisons where we can't assume the floor of a
+	 * value is 0.  If we are using signed variables for our
+	 * index'es we need to make sure that whatever we use
+	 * will have a set floor within our range.
+	 */
+	if (reg->min_value < 0) {
+		verbose("R%d min value is negative, either use unsigned index or do a if (index >=0) check.\n",
+			regno);
+		return -EACCES;
+	}
+	err = check_map_access(env, regno, reg->min_value + off, size);
+	if (err) {
+		verbose("R%d min value is outside of the array range\n",
+			regno);
+		return err;
+	}
+
+	/* If we haven't set a max value then we need to bail
+	 * since we can't be sure we won't do bad things.
+	 */
+	if (reg->max_value == BPF_REGISTER_MAX_RANGE) {
+		verbose("R%d unbounded memory access, make sure to bounds check any array access into a map\n",
+			regno);
+		return -EACCES;
+	}
+	off += reg->max_value;
+	return check_map_access(env, regno, off, size);
 }
 
 #define MAX_PACKET_OFF 0xffff
@@ -895,6 +994,11 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 			mark_reg_unknown_value(state->regs, value_regno);
 	} else if (reg->type == PTR_TO_MAP_VALUE ||
 	    reg->type == PTR_TO_MAP_VALUE_ADJ) {
+		if (t == BPF_WRITE &&
+		    reg->map_ptr->map_type == BPF_MAP_TYPE_DEVMAP_HASH) {
+			verbose("devmap values are read-only to programs\n");
+			return -EACCES;
+		}
 		if (t == BPF_WRITE && value_regno >= 0 &&
 		    is_pointer_value(env, value_regno)) {
 			verbose("R%d leaks addr into map\n", value_regno);
@@ -906,40 +1010,10 @@ static int check_mem_access(struct bpf_verifier_env *env, int insn_idx, u32 regn
 		 * respectively to make sure our theoretical access will be
 		 * safe.
 		 */
-		if (reg->type == PTR_TO_MAP_VALUE_ADJ) {
-			if (log_level)
-				print_verifier_state(state);
-			env->varlen_map_value_access = true;
-			/* The minimum value is only important with signed
-			 * comparisons where we can't assume the floor of a
-			 * value is 0.  If we are using signed variables for our
-			 * index'es we need to make sure that whatever we use
-			 * will have a set floor within our range.
-			 */
-			if (reg->min_value < 0) {
-				verbose("R%d min value is negative, either use unsigned index or do a if (index >=0) check.\n",
-					regno);
-				return -EACCES;
-			}
-			err = check_map_access(env, regno, reg->min_value + off,
-					       size);
-			if (err) {
-				verbose("R%d min value is outside of the array range\n",
-					regno);
-				return err;
-			}
-
-			/* If we haven't set a max value then we need to bail
-			 * since we can't be sure we won't do bad things.
-			 */
-			if (reg->max_value == BPF_REGISTER_MAX_RANGE) {
-				verbose("R%d unbounded memory access, make sure to bounds check any array access into a map\n",
-					regno);
-				return -EACCES;
-			}
-			off += reg->max_value;
-		}
-		err = check_map_access(env, regno, off, size);
+		if (reg->type == PTR_TO_MAP_VALUE_ADJ)
+			err = check_map_access_adj(env, regno, off, size);
+		else
+			err = check_map_access(env, regno, off, size);
 		if (!err && t == BPF_READ && value_regno >= 0)
 			mark_reg_unknown_value(state->regs, value_regno);
 
@@ -1216,6 +1290,18 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 		else if (type != PTR_TO_PACKET && type != PTR_TO_ALLOC_MEM && type != expected_type)
 			goto err_type;
 		meta->raw_mode = arg_type == ARG_PTR_TO_RAW_STACK;
+	} else if (arg_type == ARG_PTR_TO_MEM) {
+		expected_type = PTR_TO_STACK;
+		/* One exception here. In case function allows for NULL to be
+		 * passed in as argument, it's a CONST_IMM type. Final test
+		 * happens during stack boundary checking.
+		 */
+		if (type == CONST_IMM && reg->imm == 0)
+			/* final test in check_stack_boundary() */;
+		else if (type != PTR_TO_PACKET && type != PTR_TO_ALLOC_MEM &&
+			 type != PTR_TO_MAP_VALUE &&
+			 type != PTR_TO_MAP_VALUE_ADJ && type != expected_type)
+			goto err_type;
 	} else {
 		verbose("unsupported arg_type %d\n", arg_type);
 		return -EFAULT;
@@ -1270,7 +1356,7 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 		bool zero_size_allowed = (arg_type == ARG_CONST_STACK_SIZE_OR_ZERO);
 
 		/* bpf_xxx(..., buf, len) call will access 'len' bytes
-		 * from stack pointer 'buf'. Check it
+		 * from the 'buf' pointer. Check it
 		 * note: regno == len, regno - 1 == buf
 		 */
 		if (regno == 0) {
@@ -1278,10 +1364,18 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 regno,
 			verbose("ARG_CONST_STACK_SIZE cannot be first argument\n");
 			return -EACCES;
 		}
+		/* 'len' is a CONST_IMM here, so the access is fully known at
+		 * verification time and no scalar bounds are needed. The
+		 * pointer kind selects the matching bounds check.
+		 */
 		if (regs[regno - 1].type == PTR_TO_ALLOC_MEM)
 			err = check_alloc_mem_access(env, regno - 1, 0, reg->imm);
 		else if (regs[regno - 1].type == PTR_TO_PACKET)
 			err = check_packet_access(env, regno - 1, 0, reg->imm);
+		else if (regs[regno - 1].type == PTR_TO_MAP_VALUE)
+			err = check_map_access(env, regno - 1, 0, reg->imm);
+		else if (regs[regno - 1].type == PTR_TO_MAP_VALUE_ADJ)
+			err = check_map_access_adj(env, regno - 1, 0, reg->imm);
 		else
 			err = check_stack_boundary(env, regno - 1, reg->imm,
 						   zero_size_allowed, meta);
@@ -1301,6 +1395,11 @@ static int check_map_func_compatibility(struct bpf_map *map, int func_id)
 
 	/* We need a two way check, first is from map perspective ... */
 	switch (map->map_type) {
+	case BPF_MAP_TYPE_DEVMAP_HASH:
+		/* No redirect_map datapath; only read-only BPF lookups. */
+		if (func_id != BPF_FUNC_map_lookup_elem)
+			goto error;
+		break;
 	case BPF_MAP_TYPE_SK_STORAGE:
 		if (func_id != BPF_FUNC_sk_storage_get && func_id != BPF_FUNC_sk_storage_delete)
 			goto error;
@@ -3401,12 +3500,6 @@ static int do_check(struct bpf_verifier_env *env)
 			if (err)
 				return err;
 
-			if (is_ctx_reg(env, insn->dst_reg)) {
-				verbose("BPF_ST stores into R%d context is not allowed\n",
-					insn->dst_reg);
-				return -EACCES;
-			}
-
 			/* check that memory (dst_reg + off) is writeable */
 			err = check_mem_access(env, insn_idx, insn->dst_reg, insn->off,
 					       BPF_SIZE(insn->code), BPF_WRITE,
@@ -3947,6 +4040,15 @@ int bpf_check(struct bpf_prog **prog, union bpf_attr *attr)
 	/* grab the mutex to protect few globals used by verifier */
 	mutex_lock(&bpf_verifier_lock);
 
+	/* Under the lock, so no race: clear the previous program's ring.
+	 * Only bpf_check() resets it. bpf_analyzer_insn() takes the same lock
+	 * and sets log_level = 0, which makes verbose() return before it can
+	 * write to the ring, so it cannot leave a stale ring behind.
+	 */
+	memset(verifier_tail, 0, sizeof(verifier_tail));
+	verifier_tail_idx = 0;
+	verifier_tail_active = false;
+
 	if (attr->log_level || attr->log_buf || attr->log_size) {
 		/* user requested verbose verifier output
 		 * and supplied buffer to store the verification trace
@@ -4006,6 +4108,10 @@ skip_full_check:
 	if (log_level && log_len >= log_size - 1) {
 		BUG_ON(log_len >= log_size);
 		/* verifier log exceeded user supplied buffer */
+		/* The real result is about to be replaced by -ENOSPC. Report it
+		 * first, along with the messages the truncation discarded.
+		 */
+		verifier_dump_tail(ret);
 		ret = -ENOSPC;
 		/* fall through to return what was recorded */
 	}

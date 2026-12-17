@@ -5102,6 +5102,20 @@ dhd_rpm_state_thread(void *data)
 			if (dhd->pub.dongle_reset == FALSE) {
 				DHD_TIMER(("%s:\n", __FUNCTION__));
 				if (dhd->pub.up) {
+#if defined(BCMPCIE) && !defined(DHD_LB_RXC) && !defined(PCIE_ISR_THREAD)
+					/* V19: use the existing RPM tick if no IRQ arrives.
+					 * Never wait for or race the regular DPC writer.
+					 */
+					if (unlikely(READ_ONCE(dhd->pub.rx_retry_at)) &&
+					    dhd->thr_dpc_ctl.thr_pid < 0) {
+						local_bh_disable();
+						if (tasklet_trylock(&dhd->tasklet)) {
+							dhd_bus_rx_retry(&dhd->pub);
+							tasklet_unlock(&dhd->tasklet);
+						}
+						local_bh_enable();
+					}
+#endif
 					dhd_runtimepm_state(&dhd->pub);
 				}
 

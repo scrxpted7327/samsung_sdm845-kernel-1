@@ -448,6 +448,52 @@ static inline void smp_prepare_cpus(unsigned int maxcpus) { }
  * parsing is performed in place, and we should allow a component to
  * store reference of name/value for future reference.
  */
+static void __init gsi_sanitize_saved_command_line(char *cmdline)
+{
+	char *src = cmdline;
+	char *dst = cmdline;
+
+	while (*src) {
+		char *start;
+		char *end;
+		size_t length;
+
+		while (*src == ' ')
+			src++;
+		if (!*src)
+			break;
+		start = src;
+		while (*src && *src != ' ')
+			src++;
+		end = src;
+		length = end - start;
+
+		if (length >= sizeof("androidboot.wb.snapQB=") - 1 &&
+		    !strncmp(start, "androidboot.wb.snapQB=",
+			     sizeof("androidboot.wb.snapQB=") - 1))
+			continue;
+		if (dst != cmdline)
+			*dst++ = ' ';
+		if (length >= sizeof("androidboot.warranty_bit=") - 1 &&
+		    !strncmp(start, "androidboot.warranty_bit=",
+			     sizeof("androidboot.warranty_bit=") - 1)) {
+			memcpy(dst, "androidboot.warranty_bit=0",
+			       sizeof("androidboot.warranty_bit=0") - 1);
+			dst += sizeof("androidboot.warranty_bit=0") - 1;
+		} else if (length >= sizeof("androidboot.selinux=") - 1 &&
+			   !strncmp(start, "androidboot.selinux=",
+				    sizeof("androidboot.selinux=") - 1)) {
+			memcpy(dst, "androidboot.selinux=enforcing",
+			       sizeof("androidboot.selinux=enforcing") - 1);
+			dst += sizeof("androidboot.selinux=enforcing") - 1;
+		} else {
+			memmove(dst, start, length);
+			dst += length;
+		}
+	}
+	*dst = '\0';
+}
+
 static void __init setup_command_line(char *command_line)
 {
 	saved_command_line =
@@ -458,6 +504,7 @@ static void __init setup_command_line(char *command_line)
 		memblock_virt_alloc(strlen(boot_command_line) + 1, 0);
 	static_command_line = memblock_virt_alloc(strlen(command_line) + 1, 0);
 	strcpy(saved_command_line, boot_command_line);
+	gsi_sanitize_saved_command_line(saved_command_line);
 	strcpy(erased_command_line, boot_command_line);
 	strcpy(static_command_line, command_line);
 }

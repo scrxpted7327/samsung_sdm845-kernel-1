@@ -997,6 +997,7 @@ typedef struct dhd_pub {
 	/* Last error return */
 	int bcmerror;
 	uint tickcnt;
+	unsigned long rx_retry_at; /* G965W: zero unless RX posts ran dry */
 
 	/* Last error from dongle */
 	int dongle_error;

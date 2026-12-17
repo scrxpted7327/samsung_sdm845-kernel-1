@@ -607,6 +607,39 @@ slot_fail:
 	return rc;
 }
 
+/*
+ * Protected ION memory may only be mapped with CAM_MEM_FLAG_PROTECTED_MODE.
+ * Mapped as normal memory, the first DMA write makes TrustZone reset the
+ * phone. The 2026-12-15 11:37 reset got past the OPTK8 check of the IFE
+ * port's secure_mode and past cam_isp_add_io_buffers(), which both trust
+ * flags set by the HAL, so ask ION what the memory is.
+ */
+static int cam_mem_util_check_protected(struct ion_handle *hdl,
+	uint32_t flags)
+{
+	unsigned long ion_flag = 0;
+	int rc;
+
+	if (flags & CAM_MEM_FLAG_PROTECTED_MODE)
+		return 0;
+
+	rc = ion_handle_get_flags(tbl.client, hdl, &ion_flag);
+	if (rc) {
+		CAM_ERR(CAM_CRM, "get ion flags failed %d", rc);
+		return rc;
+	}
+
+	if (!(ion_flag & (ION_FLAG_SECURE | ION_FLAG_CP_CAMERA |
+		ION_FLAG_CP_CAMERA_PREVIEW)) ||
+		(ion_flag & ION_FLAG_CP_HLOS))
+		return 0;
+
+	CAM_ERR(CAM_CRM,
+		"protected buffer refused as normal memory: flags %#x ion %#lx",
+		flags, ion_flag);
+	return -EACCES;
+}
+
 int cam_mem_mgr_map(struct cam_mem_mgr_map_cmd *cmd)
 {
 	int32_t idx;
@@ -637,6 +670,10 @@ int cam_mem_mgr_map(struct cam_mem_mgr_map_cmd *cmd)
 
 	if ((cmd->flags & CAM_MEM_FLAG_HW_READ_WRITE) ||
 		(cmd->flags & CAM_MEM_FLAG_PROTECTED_MODE)) {
+		rc = cam_mem_util_check_protected(ion_hdl, cmd->flags);
+		if (rc)
+			goto map_fail;
+
 		rc = cam_mem_util_map_hw_va(cmd->flags,
 			cmd->mmu_hdls,
 			cmd->num_hdl,

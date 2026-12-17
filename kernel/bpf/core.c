@@ -297,6 +297,13 @@ struct bpf_prog *bpf_patch_insn_single(struct bpf_prog *prog, u32 off,
 /* All BPF JIT sysctl knobs here. */
 int bpf_jit_enable   __read_mostly = IS_BUILTIN(CONFIG_BPF_JIT_ALWAYS_ON);
 int bpf_jit_harden   __read_mostly;
+/* Copied from Linux v4.20 kernel/bpf/core.c, where it sits between
+ * bpf_jit_harden and bpf_jit_limit. netbpfload writes this sysctl
+ * unconditionally and exits 25 if the file is absent, but the kallsyms
+ * export it gates upstream is not backported here, so the value is read
+ * back but nothing consumes it. See add_bpf_sysctl.py for why.
+ */
+int bpf_jit_kallsyms __read_mostly;
 long bpf_jit_limit   __read_mostly;
 long bpf_jit_limit_max __read_mostly;
 

@@ -172,6 +172,10 @@ static struct device_attribute sec_battery_attrs[] = {
 	SEC_BATTERY_ATTR(cc_info),
 	SEC_BATTERY_ATTR(batt_jig_gpio),
 	SEC_BATTERY_ATTR(ext_event),
+	SEC_BATTERY_ATTR(bypass_charging),
+	SEC_BATTERY_ATTR(charge_limit_pct),
+	SEC_BATTERY_ATTR(bypass_active),
+	__ATTR(charge_limit_max, 0444, sec_bat_show_attrs, NULL),
 };
 
 void update_external_temp_table(struct sec_battery_info *battery, int temp[])
@@ -1164,6 +1168,21 @@ ssize_t sec_bat_show_attrs(struct device *dev,
 			value.intval);
 		break;
 	case EXT_EVENT:
+		break;
+	case BYPASS_CHARGING:
+		i += scnprintf(buf + i, PAGE_SIZE - i, "%d\n",
+			       battery->bypass_charging ? 1 : 0);
+		break;
+	case CHARGE_LIMIT_PCT:
+		i += scnprintf(buf + i, PAGE_SIZE - i, "%d\n",
+			       battery->charge_limit_pct);
+		break;
+	case BYPASS_ACTIVE:
+		i += scnprintf(buf + i, PAGE_SIZE - i, "%d\n",
+			       battery->bypass_applied ? 1 : 0);
+		break;
+	case CHARGE_LIMIT_MAX:
+		i += scnprintf(buf + i, PAGE_SIZE - i, "100\n");
 		break;
 	default:
 		i = -EINVAL;
@@ -2416,6 +2435,42 @@ ssize_t sec_bat_store_attrs(
 			queue_delayed_work(battery->monitor_wqueue, &battery->ext_event_work, 0);
 			ret = count;
 		}
+		break;
+	case BYPASS_CHARGING:
+		if (sscanf(buf, "%10d\n", &x) == 1) {
+			if (x != 0 && x != 1) {
+				ret = -EINVAL;
+				break;
+			}
+			battery->bypass_charging = (x == 1);
+			dev_info(battery->dev, "%s: bypass_charging=%d\n", __func__, x);
+			sec_bat_apply_bypass_state(battery);
+			power_supply_changed(battery->psy_bat);
+			ret = count;
+		} else {
+			ret = -EINVAL;
+		}
+		break;
+	case CHARGE_LIMIT_PCT:
+		if (sscanf(buf, "%10d\n", &x) == 1) {
+			if (x != 0 && (x < 80 || x > 100)) {
+				ret = -EINVAL;
+				break;
+			}
+			/* A hold belongs to the threshold that armed it. */
+			if (battery->charge_limit_pct != x)
+				battery->charge_limit_hold = false;
+			battery->charge_limit_pct = x;
+			dev_info(battery->dev, "%s: charge_limit_pct=%d\n", __func__, x);
+			sec_bat_apply_bypass_state(battery);
+			power_supply_changed(battery->psy_bat);
+			ret = count;
+		} else {
+			ret = -EINVAL;
+		}
+		break;
+	case BYPASS_ACTIVE:
+		ret = -EPERM;
 		break;
 	default:
 		ret = -EINVAL;

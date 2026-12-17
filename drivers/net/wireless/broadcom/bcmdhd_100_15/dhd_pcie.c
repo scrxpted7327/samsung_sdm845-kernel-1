@@ -2092,6 +2092,40 @@ done:
 	return;
 }
 
+/* V19: caller holds the DPC tasklet. Reserve the idle bus using the
+ * watchdog's existing exclusion against suspend and teardown. Never
+ * wake a sleeping bus or acknowledge an interrupt from this path.
+ */
+void dhd_bus_rx_retry(dhd_pub_t *dhd)
+{
+	dhd_bus_t *bus = dhd->bus;
+	unsigned long flags;
+
+	DHD_GENERAL_LOCK(dhd, flags);
+	if (!dhd->up || dhd->busstate != DHD_BUS_DATA ||
+	    !DHD_BUS_BUSY_CHECK_IDLE(dhd) || bus->is_linkdown ||
+	    bus->bus_low_power_state != DHD_BUS_NO_LOW_POWER_STATE) {
+		DHD_GENERAL_UNLOCK(dhd, flags);
+		return;
+	}
+	DHD_BUS_BUSY_SET_IN_WD(dhd);
+	DHD_GENERAL_UNLOCK(dhd, flags);
+
+	if (!dhd_is_device_removed(dhd) && !dhd_query_bus_erros(dhd) &&
+	    !dhd->hang_was_sent && !dhd->smmu_fault_occurred) {
+		if (MULTIBP_ENAB(bus->sih))
+			dhd_bus_pcie_pwr_req(bus);
+		dhd_prot_rx_retry(dhd);
+		if (MULTIBP_ENAB(bus->sih))
+			dhd_bus_pcie_pwr_req_clear(bus);
+	}
+
+	DHD_GENERAL_LOCK(dhd, flags);
+	DHD_BUS_BUSY_CLEAR_IN_WD(dhd);
+	dhd_os_busbusy_wake(dhd);
+	DHD_GENERAL_UNLOCK(dhd, flags);
+}
+
 /**
  * Watchdog timer function.
  * @param dhd   Represents a specific hardware (dongle) instance that this DHD manages

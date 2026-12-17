@@ -8,3 +8,6 @@ obj-$(CONFIG_BPF_SYSCALL) += stackmap.o
 endif
 obj-$(CONFIG_CGROUP_BPF) += cgroup.o cgroup_socket.o
 obj-$(CONFIG_BPF_SYSCALL) += sk_storage.o
+ifeq ($(CONFIG_NET),y)
+obj-$(CONFIG_BPF_SYSCALL) += devmap.o
+endif

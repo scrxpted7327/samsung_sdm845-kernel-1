@@ -707,6 +707,10 @@ static void exit_notify(struct task_struct *tsk, int group_dead)
 	}
 
 	tsk->exit_state = autoreap ? EXIT_DEAD : EXIT_ZOMBIE;
+	/* OPTK6: wake pidfd waiters after exit_state is visible. */
+	smp_mb();
+	if (thread_group_leader(tsk) && thread_group_empty(tsk))
+		wake_up_all(&task_pid(tsk)->wait_pidfd);
 	if (tsk->exit_state == EXIT_DEAD)
 		list_add(&tsk->ptrace_entry, &dead);
 

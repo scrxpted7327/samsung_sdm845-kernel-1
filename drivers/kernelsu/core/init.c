@@ -17,21 +17,32 @@
 #include "runtime/ksud_boot.h"
 #include "supercall/supercall.h"
 #include "ksu.h"
+#include "feature/sulog.h"
 #include "infra/file_wrapper.h"
+#include "selinux/selinux.h"
+#include "feature/shell_su_adb_only.h"
+#include "feature/adb_root.h"
 #ifdef CONFIG_KSU_SUSFS
 #include <linux/susfs.h>
-#endif // #ifdef CONFIG_KSU_SUSFS
-#include "selinux/selinux.h"
+#endif
 
 extern void __init ksu_lsm_hook_init(void);
 extern int ksu_handle_execveat_sucompat(int *fd, struct filename **filename_ptr,
 					void *argv, void *envp, int *flags);
-extern int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr,
-				    void *argv, void *envp, int *flags);
+
+/*
+ * The manual call site in fs/exec.c (__do_execve_file) already hands us
+ * struct user_arg_ptr values, so pass them straight through with their real
+ * type. Declaring the parameter as void* here while ksud_integration.c
+ * defines it as struct user_arg_ptr* is a conflicting declaration of the
+ * same symbol.
+ */
 int ksu_handle_execveat(int *fd, struct filename **filename_ptr, void *argv,
 			void *envp, int *flags)
 {
-	ksu_handle_execveat_ksud(fd, filename_ptr, argv, envp, flags);
+	ksu_handle_execveat_ksud(fd, filename_ptr,
+				 (struct user_arg_ptr *)argv,
+				 (struct user_arg_ptr *)envp, flags);
 	return ksu_handle_execveat_sucompat(fd, filename_ptr, argv, envp,
 					    flags);
 }
@@ -76,8 +87,28 @@ __attribute__((naked)) int __init kernelsu_init_early(void)
 struct cred *ksu_cred;
 bool ksu_late_loaded;
 
+#ifdef CONFIG_KSU_DEBUG
+bool allow_shell = true;
+#else
+bool allow_shell = false;
+#endif
+module_param(allow_shell, bool, 0);
+
+bool ksu_no_custom_rc = false;
+module_param_named(norc, ksu_no_custom_rc, bool, 0);
+
+#ifdef MODULE
+bool ksu_bundled = false;
+module_param_named(bundled, ksu_bundled, bool, 0);
+#endif
+
 int __init kernelsu_init(void)
 {
+#ifdef KSU_MANAGER_PACKAGE
+	pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) ", package name " KSU_MANAGER_PACKAGE "\n");
+#else
+	pr_info("welcome to KernelSU version " __stringify(KERNEL_SU_VERSION) "\n");
+#endif
 #ifdef MODULE
 	ksu_late_loaded = (current->pid != 1);
 #else
@@ -94,16 +125,35 @@ int __init kernelsu_init(void)
 	pr_alert("*************************************************************");
 #endif
 
+	if (allow_shell) {
+		pr_alert("shell is allowed at init!");
+	}
+
     ksu_cred = prepare_creds();
     if (!ksu_cred) {
         pr_err("prepare cred failed!\n");
+        return -ENOSYS;
     }
 
 	ksu_feature_init();
+#ifdef CONFIG_KSU_SUSFS
+	susfs_init();
+#endif
+
+	ksu_sulog_init();
+
+	ksu_adb_root_init();
+
+	ksu_shell_su_adb_only_init();
+
+	ksu_feature_apply_forced();
+
+	ksu_lsm_hook_init();
+
 
 	ksu_supercalls_init();
 
-	
+	ksu_app_profile_init();
 
 	if (ksu_late_loaded) {
 		pr_info("late load mode, skipping kprobe hooks\n");
@@ -136,16 +186,10 @@ int __init kernelsu_init(void)
 
 	} else {
 		ksu_syscall_hook_manager_init();
-		
-		ksu_lsm_hook_init();
 
 		ksu_allowlist_init();
 
 		ksu_throne_tracker_init();
-
-#ifdef CONFIG_KSU_SUSFS
-    	susfs_init();
-#endif // #ifdef CONFIG_KSU_SUSFS
 
 		ksu_ksud_init();
 
@@ -179,6 +223,13 @@ void __exit kernelsu_exit(void)
 	ksu_throne_tracker_exit();
 
 	ksu_allowlist_exit();
+
+
+	ksu_sulog_exit();
+
+	ksu_adb_root_exit();
+
+	ksu_shell_su_adb_only_exit();
 
 	ksu_feature_exit();
 

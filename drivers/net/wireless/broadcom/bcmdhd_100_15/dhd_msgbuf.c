@@ -40,6 +40,7 @@
 #include <dngl_stats.h>
 #include <dhd.h>
 #include <dhd_proto.h>
+#include <linux/jiffies.h>
 
 #include <dhd_bus.h>
 
@@ -3237,6 +3238,7 @@ dhd_prot_init(dhd_pub_t *dhd)
 	OSL_ATOMIC_INIT(dhd->osh, &prot->active_tx_count);
 	prot->data_seq_no = 0;
 	prot->ioctl_seq_no = 0;
+	WRITE_ONCE(dhd->rx_retry_at, 0);
 	prot->rxbufpost = 0;
 	prot->cur_event_bufs_posted = 0;
 	prot->ioctl_state = 0;
@@ -3596,6 +3598,7 @@ dhd_prot_reset(dhd_pub_t *dhd)
 	prot->rx_metadata_offset = 0;
 	prot->tx_metadata_offset = 0;
 
+	WRITE_ONCE(dhd->rx_retry_at, 0);
 	prot->rxbufpost = 0;
 	prot->cur_event_bufs_posted = 0;
 	prot->cur_ioctlresp_bufs_posted = 0;
@@ -4458,7 +4461,7 @@ dhd_msgbuf_rxbuf_post(dhd_pub_t *dhd, bool use_rsv_pktid)
 		/* Post buffers */
 		retcount = dhd_prot_rxbuf_post(dhd, fillbufs, use_rsv_pktid);
 
-		if (retcount >= 0) {
+		if (retcount > 0) {
 			prot->rxbufpost += (uint16)retcount;
 #ifdef DHD_LB_RXC
 			/* dhd_prot_rxbuf_post returns the number of buffers posted */
@@ -4467,9 +4470,41 @@ dhd_msgbuf_rxbuf_post(dhd_pub_t *dhd, bool use_rsv_pktid)
 			/* how many more to post */
 			fillbufs = prot->max_rxbufpost - prot->rxbufpost;
 		} else {
-			/* Make sure we don't run loop any further */
-			fillbufs = 0;
+			/* V19: 255 immediate GFP_ATOMIC retries cannot reclaim. */
+			break;
 		}
+	}
+#ifndef DHD_LB_RXC
+	if (prot->rxbufpost < RX_BUF_BURST)
+		WRITE_ONCE(dhd->rx_retry_at, (jiffies + msecs_to_jiffies(100)) | 1UL);
+	else if (unlikely(dhd->rx_retry_at))
+		WRITE_ONCE(dhd->rx_retry_at, 0);
+#endif
+}
+
+/* V19: one burst restores RX completions, which handle normal refills.
+ * Called only by the regular DPC or with its tasklet exclusively held.
+ */
+void dhd_prot_rx_retry(dhd_pub_t *dhd)
+{
+	dhd_prot_t *prot = dhd->prot;
+	unsigned long due = READ_ONCE(dhd->rx_retry_at);
+	int posted;
+
+	if (!due || time_before(jiffies, due) || !dhd->up ||
+	    dhd->busstate != DHD_BUS_DATA || !prot || !prot->rxbufpost_sz ||
+	    prot->rxbufpost >= RX_BUF_BURST ||
+	    prot->rxbufpost + RX_BUF_BURST > prot->max_rxbufpost)
+		return;
+
+	posted = dhd_prot_rxbuf_post(dhd, RX_BUF_BURST, FALSE);
+	if (posted > 0)
+		prot->rxbufpost += (uint16)posted;
+	if (prot->rxbufpost >= RX_BUF_BURST) {
+		WRITE_ONCE(dhd->rx_retry_at, 0);
+		DHD_ERROR_RLMT(("%s: RX buffers replenished\n", __FUNCTION__));
+	} else {
+		WRITE_ONCE(dhd->rx_retry_at, (jiffies + msecs_to_jiffies(500)) | 1UL);
 	}
 }
 
@@ -4538,8 +4573,10 @@ dhd_prot_rxbuf_post(dhd_pub_t *dhd, uint16 count, bool use_rsv_pktid)
 		pktbuf_pa[i] = pa;
 	}
 
-	/* only post what we have */
+	/* V19: a zero-length claim could flip the empty ring's phase. */
 	count = i;
+	if (!count)
+		goto cleanup;
 
 	/* grab the ring lock to allocate pktid and post on ring */
 	DHD_RING_LOCK(ring->ring_lock, flags);
@@ -5582,6 +5619,12 @@ dhd_prot_process_msgbuf_rxcpl(dhd_pub_t *dhd, uint bound, int ringtype)
 		msg_addr = dhd_prot_get_read_addr(dhd, ring, &msg_len);
 		if (msg_addr == NULL) {
 			DHD_RING_UNLOCK(ring->ring_lock, flags);
+#ifndef DHD_LB_RXC
+			/* TX or control work can restart RX after an idle stall. */
+			if (!n && ringtype == DHD_REGULAR_RING &&
+			    unlikely(dhd->rx_retry_at))
+				dhd_prot_rx_retry(dhd);
+#endif
 			break;
 		}
 

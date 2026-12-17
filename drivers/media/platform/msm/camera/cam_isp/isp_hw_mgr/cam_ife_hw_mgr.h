@@ -99,6 +99,8 @@ struct cam_ife_hw_mgr_debug {
  * @ctx_index:              acquired context id.
  * @hw_mgr:                 IFE hw mgr which owns this context
  * @ctx_in_use:             flag to tell whether context is active
+ * @reserved_input:         input port held until context recycle, or zero
+ *                          when free; protected by ctx_mutex
  * @res_list_ife_in:        Starting resource(TPG,PHY0, PHY1...) Can only be
  *                          one.
  * @res_list_csid:          CSID resource list
@@ -129,6 +131,7 @@ struct cam_ife_hw_mgr_ctx {
 	uint32_t                        ctx_index;
 	struct cam_ife_hw_mgr          *hw_mgr;
 	uint32_t                        ctx_in_use;
+	uint32_t                        reserved_input;
 
 	struct cam_ife_hw_mgr_res       res_list_ife_in;
 	struct list_head                res_list_ife_cid;

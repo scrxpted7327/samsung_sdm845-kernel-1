@@ -2842,6 +2842,20 @@ static int __qseecom_unload_app(struct qseecom_dev_handle *data,
 	return ret;
 }
 
+/*
+ * OPTK7: sec_iris is both the iris matcher and the TA that cam_csiphy loads
+ * to protect the secure camera path. Keep it loaded once it has been used:
+ * the registered entry stays in the list with a zero reference count and the
+ * next client picks it up by name. Reopening it takes about 2 ms instead of
+ * 275 ms. OPTK7 added this as a fix for the 2026-12-15 camera resets, which
+ * it was not: the phone reset again with the TA resident.
+ *
+ * This is not the keymaste early exit below. That one skips the wait for
+ * in-flight commands and leaks the reference, which is harmless only for an
+ * app that is never closed.
+ */
+#define QSEECOM_RESIDENT_APP "sec_iris"
+
 static int qseecom_unload_app(struct qseecom_dev_handle *data,
 				bool app_crash)
 {
@@ -2853,6 +2867,7 @@ static int qseecom_unload_app(struct qseecom_dev_handle *data,
 	bool found_app = false;
 	bool found_dead_app = false;
 	bool doublecheck = false;
+	bool resident = false;
 
 	if (!data) {
 		pr_err("Invalid/uninitialized device handle\n");
@@ -2878,6 +2893,14 @@ static int qseecom_unload_app(struct qseecom_dev_handle *data,
 					if (ptr_app->app_blocked ||
 							ptr_app->check_block)
 						app_crash = false;
+					if (!strcmp(ptr_app->app_name,
+						QSEECOM_RESIDENT_APP)) {
+						/* Drop only this client. */
+						app_crash = false;
+						resident =
+							ptr_app->ref_cnt == 1;
+						break;
+					}
 					if (app_crash || ptr_app->ref_cnt == 1)
 						unload = true;
 					break;
@@ -2896,6 +2919,10 @@ static int qseecom_unload_app(struct qseecom_dev_handle *data,
 			goto unload_exit;
 		}
 	}
+
+	if (resident)
+		pr_info("App %d(%s) is idle and stays resident in TZ\n",
+			data->client.app_id, (char *)data->client.app_name);
 
 	if (found_dead_app)
 		pr_warn("cleanup app_id %d(%s)\n", data->client.app_id,

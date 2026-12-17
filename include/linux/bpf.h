@@ -104,6 +104,24 @@ enum bpf_arg_type {
 	ARG_PTR_TO_SOCKET,
 	ARG_PTR_TO_SOCKET_OR_NULL,
 	ARG_PTR_TO_MAP_VALUE_OR_NULL,
+
+	/* Appended, so that no existing prototype's enum value moves.
+	 *
+	 * A pointer to readable kernel memory which is not only the program
+	 * stack. Named after upstream's ARG_PTR_TO_MEM (39f19ebbf57b), but
+	 * this tree's implementation is deliberately narrower and is used by
+	 * exactly one helper today: bpf_skb_store_bytes()'s 'from' buffer.
+	 * check_func_arg() accepts PTR_TO_STACK, PTR_TO_PACKET,
+	 * PTR_TO_ALLOC_MEM, PTR_TO_MAP_VALUE and PTR_TO_MAP_VALUE_ADJ. The
+	 * required bounds are enforced by the paired ARG_CONST_STACK_SIZE
+	 * argument, which must hold a CONST_IMM; see check_func_arg().
+	 *
+	 * The other memory helpers keep the narrower ARG_PTR_TO_STACK /
+	 * ARG_PTR_TO_RAW_STACK types, most of which take a destination
+	 * buffer, where the stack initialisation tracking this tree relies
+	 * on has no map value equivalent.
+	 */
+	ARG_PTR_TO_MEM,
 };
 
 /* type of values returned from helper functions */

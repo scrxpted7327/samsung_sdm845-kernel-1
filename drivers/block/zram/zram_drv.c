@@ -1385,19 +1385,24 @@ compress_again:
 	 * if we have a 'non-null' handle here then we are coming
 	 * from the slow path and handle has already been allocated.
 	 */
+	/*
+	 * gsi-compat ZRAMCMA: no __GFP_CMA. With it, zsmalloc pages fill the
+	 * ION secure_display and adsp CMA regions, and under swap load
+	 * alloc_contig_range reports those PFNs busy (cma_alloc ret -16), so
+	 * the iris IR camera and DSP buffers cannot be allocated.
+	 */
 	if (!handle)
 		handle = zs_malloc(zram->mem_pool, comp_len,
 				__GFP_KSWAPD_RECLAIM |
 				__GFP_NOWARN |
 				__GFP_HIGHMEM |
-				__GFP_MOVABLE |
-				__GFP_CMA);
+				__GFP_MOVABLE);
 	if (!handle) {
 		zcomp_stream_put(zram->comp);
 		atomic64_inc(&zram->stats.writestall);
 		handle = zs_malloc(zram->mem_pool, comp_len,
 				GFP_NOIO | __GFP_HIGHMEM |
-				__GFP_MOVABLE | __GFP_CMA);
+				__GFP_MOVABLE);
 		if (handle)
 			goto compress_again;
 		return -ENOMEM;

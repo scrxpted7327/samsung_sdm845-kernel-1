@@ -2412,6 +2412,9 @@ static int sec_ts_probe(struct i2c_client *client, const struct i2c_device_id *i
 	sec_ts_ioctl_init(ts);
 
 	ts_dup = ts;
+	/* OPTK6: keep S6SY761X in full active touch scan mode while screen is on. */
+	ts->fix_active_mode = 1;
+	sec_ts_fix_tmode(ts, TOUCH_SYSTEM_MODE_TOUCH, TOUCH_MODE_STATE_TOUCH);
 	ts->probe_done = true;
 
 	input_err(true, &ts->client->dev, "%s: done\n", __func__);

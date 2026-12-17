@@ -404,6 +404,10 @@ struct sec_battery_info {
 	int test_mode;
 	bool factory_mode;
 	bool store_mode;
+	bool bypass_charging;
+	int charge_limit_pct;
+	bool charge_limit_hold;
+	bool bypass_applied;
 
 	/* MTBF test for CMCC */
 	bool is_hc_usb;
@@ -507,6 +511,8 @@ extern void sec_bat_set_misc_event(struct sec_battery_info *battery, unsigned in
 extern void sec_bat_set_current_event(struct sec_battery_info *battery, unsigned int current_event_val, unsigned int current_event_mask);
 extern void sec_bat_get_battery_info(struct sec_battery_info *battery);
 extern int sec_bat_set_charge(struct sec_battery_info *battery, int chg_mode);
+extern bool sec_bat_should_bypass_charge(struct sec_battery_info *battery);
+extern void sec_bat_apply_bypass_state(struct sec_battery_info *battery);
 extern int sec_bat_set_charging_current(struct sec_battery_info *battery);
 extern void sec_bat_aging_check(struct sec_battery_info *battery);
 

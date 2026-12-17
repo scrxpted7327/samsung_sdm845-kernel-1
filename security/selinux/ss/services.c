@@ -73,6 +73,7 @@
 int selinux_policycap_netpeer;
 int selinux_policycap_openperm;
 int selinux_policycap_alwaysnetwork;
+int selinux_policycap_nnp_nosuid_transition;
 
 static DEFINE_RWLOCK(policy_rwlock);
 
@@ -86,6 +87,19 @@ int ss_initialized;
  * occurs.
  */
 static u32 latest_granting;
+
+#ifdef CONFIG_KSU
+u32 ksu_selinux_next_policy_seqno(void)
+{
+	unsigned long flags;
+	u32 seqno;
+
+	write_lock_irqsave(&policy_rwlock, flags);
+	seqno = ++latest_granting;
+	write_unlock_irqrestore(&policy_rwlock, flags);
+	return seqno;
+}
+#endif
 
 /* Forward declaration. */
 static int context_struct_to_string(struct context *context, char **scontext,
@@ -1997,6 +2011,9 @@ static void security_load_policycaps(void)
 						  POLICYDB_CAPABILITY_OPENPERM);
 	selinux_policycap_alwaysnetwork = ebitmap_get_bit(&policydb.policycaps,
 						  POLICYDB_CAPABILITY_ALWAYSNETWORK);
+	selinux_policycap_nnp_nosuid_transition =
+		ebitmap_get_bit(&policydb.policycaps,
+				POLICYDB_CAPABILITY_NNP_NOSUID_TRANSITION);
 }
 
 static int security_preserve_bools(struct policydb *p);

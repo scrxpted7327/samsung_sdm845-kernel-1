@@ -985,6 +985,76 @@ int sec_bat_set_charging_current(struct sec_battery_info *battery)
 	return 0;
 }
 
+static void sec_bat_set_charging_status(struct sec_battery_info *battery,
+		int status);
+
+bool sec_bat_should_bypass_charge(struct sec_battery_info *battery)
+{
+	if (is_nocharge_type(battery->cable_type)) {
+		battery->charge_limit_hold = false;
+		return false;
+	}
+
+	/* Hard floor: bypass charging only functions at 80% capacity or higher. */
+	if (battery->capacity < 80) {
+		battery->charge_limit_hold = false;
+		return false;
+	}
+
+	if (battery->bypass_charging)
+		return true;
+
+	if (battery->charge_limit_pct >= 80 && battery->charge_limit_pct <= 100) {
+		int resume_pct = battery->charge_limit_pct - 5;
+		if (resume_pct < 80)
+			resume_pct = 80;
+		if (battery->capacity >= battery->charge_limit_pct)
+			battery->charge_limit_hold = true;
+		else if (battery->charge_limit_pct > 80 && battery->capacity <= resume_pct)
+			battery->charge_limit_hold = false;
+		return battery->charge_limit_hold;
+	}
+
+	battery->charge_limit_hold = false;
+	return false;
+}
+
+void sec_bat_apply_bypass_state(struct sec_battery_info *battery)
+{
+	if (is_nocharge_type(battery->cable_type)) {
+		battery->charge_limit_hold = false;
+		battery->bypass_applied = false;
+		return;
+	}
+
+	if (sec_bat_should_bypass_charge(battery)) {
+		battery->bypass_applied = true;
+		if (battery->status == POWER_SUPPLY_STATUS_CHARGING ||
+		    battery->status == POWER_SUPPLY_STATUS_FULL) {
+			sec_bat_set_charging_status(battery,
+				POWER_SUPPLY_STATUS_NOT_CHARGING);
+		}
+		if (battery->charger_mode == SEC_BAT_CHG_MODE_CHARGING) {
+			sec_bat_set_charge(battery,
+				SEC_BAT_CHG_MODE_CHARGING_OFF);
+		}
+		return;
+	}
+
+	if (battery->bypass_applied) {
+		battery->bypass_applied = false;
+		if (battery->status == POWER_SUPPLY_STATUS_NOT_CHARGING &&
+		    battery->health == POWER_SUPPLY_HEALTH_GOOD &&
+		    !battery->is_abnormal_temp &&
+		    !is_slate_mode(battery) &&
+		    !(battery->current_event & SEC_BAT_CURRENT_EVENT_CHARGE_DISABLE)) {
+			sec_bat_set_charging_status(battery,
+				POWER_SUPPLY_STATUS_CHARGING);
+			sec_bat_set_charge(battery, SEC_BAT_CHG_MODE_CHARGING);
+		}
+	}
+}
+
 int sec_bat_set_charge(struct sec_battery_info *battery,
 			int chg_mode)
 {
@@ -998,6 +1068,14 @@ int sec_bat_set_charge(struct sec_battery_info *battery,
 	if ((battery->current_event & SEC_BAT_CURRENT_EVENT_CHARGE_DISABLE) &&
 		(chg_mode == SEC_BAT_CHG_MODE_CHARGING)) {
 		dev_info(battery->dev, "%s: charge disable by HMT\n", __func__);
+		chg_mode = SEC_BAT_CHG_MODE_CHARGING_OFF;
+	}
+
+	if (sec_bat_should_bypass_charge(battery) &&
+		(chg_mode == SEC_BAT_CHG_MODE_CHARGING)) {
+		dev_info(battery->dev, "%s: bypass charging active (bypass=%d limit=%d cap=%d)\n",
+			__func__, battery->bypass_charging, battery->charge_limit_pct, battery->capacity);
+		battery->bypass_applied = true;
 		chg_mode = SEC_BAT_CHG_MODE_CHARGING_OFF;
 	}
 
@@ -3705,6 +3783,7 @@ skip_current_monitor:
 			sec_bat_set_charge(battery, SEC_BAT_CHG_MODE_CHARGING);
 		}
 	}
+	sec_bat_apply_bypass_state(battery);
 	power_supply_changed(battery->psy_bat);
 
 skip_monitor:
@@ -4026,6 +4105,8 @@ static void sec_bat_cable_work(struct work_struct *work)
 		battery->is_vbatovlo = false;
 		battery->is_abnormal_temp = false;
 
+		battery->charge_limit_hold = false;
+		battery->bypass_applied = false;
 		sec_bat_set_charge(battery, SEC_BAT_CHG_MODE_CHARGING_OFF);
 	} else if(is_slate_mode(battery)) {
 		dev_info(battery->dev,

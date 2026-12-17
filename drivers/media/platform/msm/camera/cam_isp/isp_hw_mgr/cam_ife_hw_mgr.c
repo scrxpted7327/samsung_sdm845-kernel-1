@@ -14,6 +14,8 @@
 #include <linux/string.h>
 #include <linux/uaccess.h>
 #include <linux/debugfs.h>
+#include <linux/ktime.h>
+#include <linux/wait.h>
 #include <soc/qcom/scm.h>
 #include <uapi/media/cam_isp.h>
 #include "cam_smmu_api.h"
@@ -446,19 +448,41 @@ static int cam_ife_hw_mgr_release_hw_for_ctx(
 }
 
 
+/*
+ * OPTK8: an ordinary camera waits this long for iris to let go of the IFE.
+ * V49 closes iris when another camera opens, which takes a few hundred ms,
+ * while the new camera gets here about 120 ms after it opens. Up to OPTK7 it
+ * was refused, so no camera app could start while the lock screen scanned.
+ *
+ * This replaces the OPTK7 settle time. That one made an ordinary camera wait
+ * 500 ms after iris had released the IFE, and the phone still reset.
+ */
+#define CAM_IFE_IRIS_YIELD_MS 1000
+
+static DECLARE_WAIT_QUEUE_HEAD(cam_ife_iris_released);
+
 static int cam_ife_hw_mgr_put_ctx(
 	struct list_head                 *src_list,
 	struct cam_ife_hw_mgr_ctx       **ife_ctx)
 {
 	int rc                              = 0;
 	struct cam_ife_hw_mgr_ctx *ctx_ptr  = NULL;
+	bool iris_released                  = false;
 
 	mutex_lock(&g_ife_hw_mgr.ctx_mutex);
 	ctx_ptr = *ife_ctx;
-	if (ctx_ptr)
+	if (ctx_ptr) {
+		if (src_list == &g_ife_hw_mgr.free_ctx_list) {
+			iris_released = ctx_ptr->reserved_input ==
+				CAM_ISP_IFE_IN_RES_PHY_3;
+			WRITE_ONCE(ctx_ptr->reserved_input, 0);
+		}
 		list_add_tail(&ctx_ptr->list, src_list);
+	}
 	*ife_ctx = NULL;
 	mutex_unlock(&g_ife_hw_mgr.ctx_mutex);
+	if (iris_released)
+		wake_up_all(&cam_ife_iris_released);
 	return rc;
 }
 
@@ -1106,13 +1130,106 @@ err:
 	return rc;
 }
 
+/*
+ * star2qlte V25: secure iris startup overlapped a normal IFE stream before
+ * a fatal TrustZone SMMU reset. The GSI opens iris directly via HIDL, so
+ * CameraService cannot arbitrate both clients. Reserve the input before
+ * taking hardware resources and hold it until the context is recycled.
+ */
+static struct cam_ife_hw_mgr_ctx *cam_ife_hw_mgr_find_holder(
+	struct cam_ife_hw_mgr_ctx *ctx, bool iris)
+{
+	struct cam_ife_hw_mgr_ctx *other;
+	uint32_t i, held;
+
+	for (i = 0; i < CAM_CTX_MAX; i++) {
+		other = &ctx->hw_mgr->ctx_pool[i];
+		held = READ_ONCE(other->reserved_input);
+		if (other != ctx && held &&
+			iris == (held == CAM_ISP_IFE_IN_RES_PHY_3))
+			return other;
+	}
+	return NULL;
+}
+
+/*
+ * OPTK8: iris is refused while an ordinary camera holds an input. An ordinary
+ * camera waits for iris instead. It reserves its input first, so iris cannot
+ * start again in the meantime, and sleeps without ctx_mutex, which the iris
+ * release needs. It touches no hardware before iris is gone.
+ */
+static int cam_ife_hw_mgr_claim_input(struct cam_ife_hw_mgr_ctx *ctx,
+	uint32_t input)
+{
+	struct cam_ife_hw_mgr *mgr = ctx->hw_mgr;
+	struct cam_ife_hw_mgr_ctx *holder;
+	bool iris = input == CAM_ISP_IFE_IN_RES_PHY_3;
+	u64 began;
+
+	mutex_lock(&mgr->ctx_mutex);
+	holder = cam_ife_hw_mgr_find_holder(ctx, !iris);
+	if (!holder || !iris)
+		WRITE_ONCE(ctx->reserved_input, input);
+	mutex_unlock(&mgr->ctx_mutex);
+	if (!holder)
+		return 0;
+
+	if (!iris) {
+		began = ktime_get_ns();
+		if (wait_event_timeout(cam_ife_iris_released,
+			!cam_ife_hw_mgr_find_holder(ctx, true),
+			msecs_to_jiffies(CAM_IFE_IRIS_YIELD_MS))) {
+			CAM_INFO(CAM_ISP, "iris yield: input %#x waited %llu ms",
+				input, div_u64(ktime_get_ns() - began,
+				NSEC_PER_MSEC));
+			return 0;
+		}
+		mutex_lock(&mgr->ctx_mutex);
+		WRITE_ONCE(ctx->reserved_input, 0);
+		mutex_unlock(&mgr->ctx_mutex);
+	}
+	CAM_WARN(CAM_ISP, "iris camera conflict: input %#x refused, ctx %u holds the other side",
+		input, holder->ctx_index);
+	return -EBUSY;
+}
+
+/*
+ * OPTK8: only iris may write secure buffers. Every 2026-12-15 reset was an
+ * ordinary camera streaming over a non-secure CSIPHY, and for the OPTK7 rear
+ * reset the HAL is known to have set it up as iris, with protected streams.
+ * V49 fixes the HAL. If that fix is ever missing, fail the camera here
+ * instead of letting TrustZone reset the phone.
+ */
+static bool cam_ife_hw_mgr_secure_misuse(struct cam_isp_in_port_info *in_port)
+{
+	uint32_t i;
+
+	if (in_port->res_type == CAM_ISP_IFE_IN_RES_PHY_3)
+		return false;
+	for (i = 0; i < in_port->num_out_res; i++) {
+		if (in_port->data[i].secure_mode) {
+			CAM_ERR(CAM_ISP, "secure output %#x refused on input %#x",
+				in_port->data[i].res_type, in_port->res_type);
+			return true;
+		}
+	}
+	return false;
+}
+
 static int cam_ife_hw_mgr_acquire_res_root(
 	struct cam_ife_hw_mgr_ctx          *ife_ctx,
 	struct cam_isp_in_port_info        *in_port)
 {
 	int rc = -1;
 
+	if (cam_ife_hw_mgr_secure_misuse(in_port))
+		return -EACCES;
+
 	if (ife_ctx->res_list_ife_in.res_type == CAM_IFE_HW_MGR_RES_UNINIT) {
+		rc = cam_ife_hw_mgr_claim_input(ife_ctx, in_port->res_type);
+		if (rc)
+			return rc;
+
 		/* first acquire */
 		ife_ctx->res_list_ife_in.res_type = CAM_IFE_HW_MGR_RES_ROOT;
 		ife_ctx->res_list_ife_in.res_id = in_port->res_type;
