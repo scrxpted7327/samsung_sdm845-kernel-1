@@ -38,7 +38,7 @@ u64 module_emit_plt_entry(struct module *mod, void *loc, const Elf64_Rela *rela,
 			  Elf64_Sym *sym);
 
 #ifdef CONFIG_RANDOMIZE_BASE
-#ifdef CONFIG_MODVERSIONS
+#if defined(CONFIG_MODVERSIONS) && !defined(ARM64_LLD_ABSOLUTE_CRCS)
 #define ARCH_RELOCATES_KCRCTAB
 #define reloc_start 		(kimage_vaddr - KIMAGE_VADDR)
 #endif

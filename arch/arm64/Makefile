@@ -14,6 +14,12 @@ LDFLAGS_vmlinux	:=--no-undefined -X -z norelro
 CPPFLAGS_vmlinux.lds = -DTEXT_OFFSET=$(TEXT_OFFSET)
 GZFLAGS		:=-9
 
+# LLD resolves absolute __crc_* symbols without dynamic relocations.
+# Subtracting the KASLR slide from them breaks module version checks.
+ifneq ($(findstring LLD,$(shell $(LD) --version 2>/dev/null | head -n1)),)
+KBUILD_CPPFLAGS += -DARM64_LLD_ABSOLUTE_CRCS
+endif
+
 ifeq ($(CONFIG_RELOCATABLE), y)
 # Pass --no-apply-dynamic-relocs to restore pre-binutils-2.27 behaviour
 # for relative relocs, since this leads to better Image compression
