@@ -15,6 +15,7 @@
  */
 
 #include <linux/syscalls.h>
+#include <linux/error-injection.h>
 #include <linux/string.h>
 #include <linux/mm.h>
 #include <linux/fs.h>
@@ -3523,6 +3524,7 @@ out:
 	__putname(page);
 	return error;
 }
+ALLOW_ERROR_INJECTION(sys_getcwd, ERRNO);
 
 /*
  * Test whether new_dentry is a subdirectory of old_dentry.

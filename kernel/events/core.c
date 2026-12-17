@@ -8126,6 +8126,14 @@ static int perf_event_set_bpf_prog(struct perf_event *event, u32 prog_fd)
 		return -EINVAL;
 	}
 
+#ifdef CONFIG_BPF_KPROBE_OVERRIDE
+	if (prog->kprobe_override &&
+	    !trace_kprobe_error_injectable(event->tp_event)) {
+		bpf_prog_put(prog);
+		return -EINVAL;
+	}
+#endif
+
 	if (is_tracepoint) {
 		int off = trace_event_get_offsets(event->tp_event);
 

@@ -1020,8 +1020,12 @@ static int aggr_pre_handler(struct kprobe *p, struct pt_regs *regs)
 	list_for_each_entry_rcu(kp, &p->list, list) {
 		if (kp->pre_handler && likely(!kprobe_disabled(kp))) {
 			set_kprobe_instance(kp);
-			if (kp->pre_handler(kp, regs))
+			if (kp->pre_handler(kp, regs)) {
+				/* A skipped function has no post or break handler. */
+				if (!kprobe_running())
+					reset_kprobe_instance();
 				return 1;
+			}
 		}
 		reset_kprobe_instance();
 	}

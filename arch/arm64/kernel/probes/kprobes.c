@@ -16,6 +16,7 @@
  * General Public License for more details.
  *
  */
+#include <linux/error-injection.h>
 #include <linux/kasan.h>
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
@@ -34,6 +35,15 @@
 #include <asm/sections.h>
 
 #include "decode-insn.h"
+
+#ifdef CONFIG_FUNCTION_ERROR_INJECTION
+void override_function_with_return(struct pt_regs *regs)
+{
+	/* At entry x30 still holds the caller's return address. */
+	regs->pc = regs->regs[30];
+}
+NOKPROBE_SYMBOL(override_function_with_return);
+#endif
 
 DEFINE_PER_CPU(struct kprobe *, current_kprobe) = NULL;
 DEFINE_PER_CPU(struct kprobe_ctlblk, kprobe_ctlblk);

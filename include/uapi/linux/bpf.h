@@ -638,6 +638,9 @@ enum bpf_func_id {
 	 */
 	BPF_FUNC_get_socket_uid,
 
+	/* Skip an error-injectable function and return arg2 to its caller. */
+	BPF_FUNC_override_return = 58,
+
 	BPF_FUNC_ktime_get_boot_ns = 125,
 	BPF_FUNC_ringbuf_output = 130,
 	BPF_FUNC_ringbuf_reserve = 131,
