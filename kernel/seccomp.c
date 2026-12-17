@@ -149,9 +149,12 @@ static int seccomp_do_user_notification(struct seccomp_listener *l,
 	list_del(&req.list);
 	if (req.state == NOTIF_INIT)
 		WRITE_ONCE(l->pending, l->pending - 1);
-	if (!err)
-		err = req.resp.error;
 	mutex_unlock(&l->lock);
+	if (!err) {
+		if (req.resp.flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+			return 0;
+		err = req.resp.error;
+	}
 skip:
 	syscall_set_return_value(current, task_pt_regs(current), err, req.resp.val);
 	return -1;
@@ -234,7 +237,9 @@ static long seccomp_notify_ioctl(struct file *file, unsigned int cmd,
 	case SECCOMP_IOCTL_NOTIF_SEND:
 		if (copy_from_user(&resp, buf, sizeof(resp)))
 			return -EFAULT;
-		if (resp.flags)
+		if (resp.flags & ~SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+			return -EINVAL;
+		if (resp.flags && (resp.error || resp.val))
 			return -EINVAL;
 		break;
 	case SECCOMP_IOCTL_NOTIF_ID_VALID:

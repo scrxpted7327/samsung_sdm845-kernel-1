@@ -70,6 +70,12 @@ struct seccomp_notif {
 	struct seccomp_data data;
 };
 
+/*
+ * The target may change pointed-to data before the syscall runs. Never
+ * rely on CONTINUE to enforce a policy based on inspected user memory.
+ */
+#define SECCOMP_USER_NOTIF_FLAG_CONTINUE (1UL << 0)
+
 struct seccomp_notif_resp {
 	__u64 id;
 	__s64 val;
