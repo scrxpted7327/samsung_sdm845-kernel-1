@@ -354,6 +354,7 @@ config HAVE_ARCH_SECCOMP_FILTER
 	  - seccomp syscall wired up
 
 config SECCOMP_FILTER
+	select ANON_INODES
 	def_bool y
 	depends on HAVE_ARCH_SECCOMP_FILTER && SECCOMP && NET
 	help
