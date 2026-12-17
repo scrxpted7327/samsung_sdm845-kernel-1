@@ -435,6 +435,10 @@ struct module {
 	unsigned int percpu_size;
 #endif
 
+#ifdef CONFIG_FUNCTION_ERROR_INJECTION
+	unsigned int num_ei_funcs;
+	const struct error_injection_entry *ei_funcs;
+#endif
 #ifdef CONFIG_TRACEPOINTS
 	unsigned int num_tracepoints;
 	struct tracepoint * const *tracepoints_ptrs;

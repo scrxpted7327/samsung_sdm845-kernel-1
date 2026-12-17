@@ -416,7 +416,8 @@ static void *prog_fd_array_get_ptr(struct bpf_map *map,
 	if (IS_ERR(prog))
 		return prog;
 
-	if (!bpf_prog_array_compatible(array, prog)) {
+	/* A tail call would bypass the perf attachment checks. */
+	if (prog->kprobe_override || !bpf_prog_array_compatible(array, prog)) {
 		bpf_prog_put(prog);
 		return ERR_PTR(-EINVAL);
 	}

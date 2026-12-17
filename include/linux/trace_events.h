@@ -431,6 +431,10 @@ trace_trigger_soft_disabled(struct trace_event_file *file)
 	return false;
 }
 
+#ifdef CONFIG_BPF_KPROBE_OVERRIDE
+bool trace_kprobe_error_injectable(struct trace_event_call *call);
+#endif
+
 #ifdef CONFIG_BPF_EVENTS
 unsigned int trace_call_bpf(struct bpf_prog *prog, void *ctx);
 #else

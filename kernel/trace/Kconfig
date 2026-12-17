@@ -470,6 +470,10 @@ config BLK_DEV_IO_TRACE
 
 	  If unsure, say N.
 
+# Keep the 4.9 option as the control for existing defconfigs.
+config KPROBE_EVENTS
+	def_bool KPROBE_EVENT
+
 config KPROBE_EVENT
 	depends on KPROBES
 	depends on HAVE_REGS_AND_STACK_ACCESS_API
@@ -512,6 +516,14 @@ config BPF_EVENTS
 	default y
 	help
 	  This allows the user to attach BPF programs to kprobe events.
+
+config BPF_KPROBE_OVERRIDE
+	bool "Allow BPF programs to override error-injectable functions"
+	depends on BPF_EVENTS && KPROBE_EVENT && FUNCTION_ERROR_INJECTION
+	help
+	  Enable the GPL-only bpf_override_return helper for kprobes at
+	  the entry of functions marked with ALLOW_ERROR_INJECTION.
+	  The helper skips the function body and supplies its return value.
 
 config PROBE_EVENTS
 	def_bool n

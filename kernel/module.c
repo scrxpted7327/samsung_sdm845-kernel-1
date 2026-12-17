@@ -20,6 +20,7 @@
 #include <linux/moduleloader.h>
 #include <linux/trace_events.h>
 #include <linux/init.h>
+#include <linux/error-injection.h>
 #include <linux/kallsyms.h>
 #include <linux/file.h>
 #include <linux/fs.h>
@@ -3123,6 +3124,11 @@ static int find_module_sections(struct module *mod, struct load_info *info)
 	}
 #endif
 
+#ifdef CONFIG_FUNCTION_ERROR_INJECTION
+	mod->ei_funcs = section_objs(info, "_error_injection_whitelist",
+				     sizeof(*mod->ei_funcs),
+				     &mod->num_ei_funcs);
+#endif
 #ifdef CONFIG_TRACEPOINTS
 	mod->tracepoints_ptrs = section_objs(info, "__tracepoints_ptrs",
 					     sizeof(*mod->tracepoints_ptrs),
