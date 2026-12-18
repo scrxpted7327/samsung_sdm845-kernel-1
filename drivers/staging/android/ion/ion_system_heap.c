@@ -120,8 +120,9 @@ static struct page *alloc_buffer_page(struct ion_system_heap *heap,
 	struct ion_page_pool *pool;
 	int vmid = get_secure_vmid(buffer->flags);
 	struct device *dev = heap->heap.priv;
+	bool use_pool = *from_pool;
 
-	if (*from_pool) {
+	if (use_pool) {
 		if (vmid > 0)
 			pool = heap->secure_pools[vmid][order_to_index(order)];
 		else if (!cached)
@@ -137,15 +138,11 @@ static struct page *alloc_buffer_page(struct ion_system_heap *heap,
 			gfp_mask = high_order_gfp_flags;
 
 		page = alloc_pages(gfp_mask, order);
-		if (page)
-			ion_pages_sync_for_device(dev, page, PAGE_SIZE << order,
-						  DMA_BIDIRECTIONAL);
 	}
-	if (!page)
-		return 0;
 
-	if (page && cached)
-		ion_pages_sync_for_device(NULL, page, PAGE_SIZE << order,
+	/* Pool allocation can change *from_pool on a miss. */
+	if (page && (cached || !use_pool))
+		ion_pages_sync_for_device(dev, page, PAGE_SIZE << order,
 					  DMA_BIDIRECTIONAL);
 	return page;
 }
