@@ -178,6 +178,9 @@ config USER_RETURN_NOTIFIER
 config HAVE_IOREMAP_PROT
 	bool
 
+config HAVE_FUNCTION_ERROR_INJECTION
+	bool
+
 config HAVE_KPROBES
 	bool
 
@@ -354,6 +357,7 @@ config HAVE_ARCH_SECCOMP_FILTER
 	  - seccomp syscall wired up
 
 config SECCOMP_FILTER
+	select ANON_INODES
 	def_bool y
 	depends on HAVE_ARCH_SECCOMP_FILTER && SECCOMP && NET
 	help

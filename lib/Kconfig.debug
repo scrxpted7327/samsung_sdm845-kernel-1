@@ -1708,6 +1708,13 @@ config NETDEV_NOTIFIER_ERROR_INJECT
 
 	  If unsure, say N.
 
+config FUNCTION_ERROR_INJECTION
+	bool "Allow error injection at selected function entries"
+	depends on HAVE_FUNCTION_ERROR_INJECTION && KPROBES
+	help
+	  Collect functions marked with ALLOW_ERROR_INJECTION so that
+	  fault injection can check which functions may return early.
+
 config FAULT_INJECTION
 	bool "Fault-injection framework"
 	depends on DEBUG_KERNEL

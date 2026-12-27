@@ -28,6 +28,11 @@
 #endif
 
 #ifdef CONFIG_SECCOMP_FILTER
+#include <linux/anon_inodes.h>
+#include <linux/file.h>
+#include <linux/poll.h>
+#include <linux/random.h>
+#include <linux/refcount.h>
 #include <linux/filter.h>
 #include <linux/pid.h>
 #include <linux/ptrace.h>
@@ -47,8 +52,8 @@
  *         outside of a lifetime-guarded section.  In general, this
  *         is only needed for handling filters shared across tasks.
  * @prev: points to a previously installed, or inherited, filter
- * @len: the number of instructions in the program
- * @insnsi: the BPF program instructions to evaluate
+ * @prog: compiled BPF program
+ * @listener: optional notification queue, fixed at attachment
  *
  * seccomp_filter objects are organized in a tree linked via the @prev
  * pointer.  For any task, it appears to be a singly-linked list starting
@@ -64,7 +69,259 @@ struct seccomp_filter {
 	atomic_t usage;
 	struct seccomp_filter *prev;
 	struct bpf_prog *prog;
+	struct seccomp_listener *listener;
 };
+
+/*
+ * The filter and the file each own one reference. The file never pins
+ * the filter tree. Final filter put can run under sighand->siglock, so
+ * it must be able to signal hangup without taking the queue mutex.
+ */
+struct seccomp_listener {
+	refcount_t refs;
+	struct mutex lock;
+	wait_queue_head_t wait;
+	struct list_head requests;
+	u64 next_id;
+	unsigned int pending;
+	bool closed;
+	bool orphaned;
+};
+
+struct seccomp_request {
+	struct list_head list;
+	struct task_struct *task;
+	const struct seccomp_data *data;
+	struct completion ready;
+	enum { NOTIF_INIT, NOTIF_SENT, NOTIF_REPLIED } state;
+	struct seccomp_notif_resp resp;
+};
+
+static void listener_put(struct seccomp_listener *l)
+{
+	if (refcount_dec_and_test(&l->refs))
+		kfree(l);
+}
+
+static int seccomp_notify_release(struct inode *inode, struct file *file)
+{
+	struct seccomp_listener *l = file->private_data;
+	struct seccomp_request *req;
+
+	mutex_lock(&l->lock);
+	WRITE_ONCE(l->closed, true);
+	list_for_each_entry(req, &l->requests, list) {
+		if (req->state == NOTIF_REPLIED)
+			continue;
+		req->resp.error = -ENOSYS;
+		req->state = NOTIF_REPLIED;
+		complete(&req->ready);
+	}
+	mutex_unlock(&l->lock);
+	listener_put(l);
+	return 0;
+}
+
+/* The target owns the request until it unlinks it under the mutex. */
+static bool seccomp_should_skip(struct seccomp_listener *l,
+				const struct seccomp_data *sd)
+{
+	struct seccomp_request req = { .task = current, .data = sd };
+	int err = -ENOSYS;
+
+	if (!l)
+		goto skip;
+
+	init_completion(&req.ready);
+	mutex_lock(&l->lock);
+	if (l->closed) {
+		mutex_unlock(&l->lock);
+		goto skip;
+	}
+	req.resp.id = l->next_id++;
+	list_add_tail(&req.list, &l->requests);
+	WRITE_ONCE(l->pending, l->pending + 1);
+	mutex_unlock(&l->lock);
+	wake_up_interruptible_poll(&l->wait, POLLIN | POLLRDNORM);
+
+	err = wait_for_completion_interruptible(&req.ready);
+	mutex_lock(&l->lock);
+	list_del(&req.list);
+	if (req.state == NOTIF_INIT)
+		WRITE_ONCE(l->pending, l->pending - 1);
+	mutex_unlock(&l->lock);
+	if (!err) {
+		if (req.resp.flags & SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+			return false;
+		err = req.resp.error;
+	}
+skip:
+	syscall_set_return_value(current, task_pt_regs(current),
+				 err, req.resp.val);
+	return true;
+}
+
+static struct seccomp_request *find_request(struct seccomp_listener *l, u64 id)
+{
+	struct seccomp_request *req;
+
+	list_for_each_entry(req, &l->requests, list)
+		if (req->resp.id == id)
+			return req;
+	return NULL;
+}
+
+static long seccomp_notify_recv(struct seccomp_listener *l, void __user *buf)
+{
+	struct seccomp_notif msg;
+	struct seccomp_request *req;
+	int ret;
+
+	if (copy_from_user(&msg, buf, sizeof(msg)))
+		return -EFAULT;
+	if (memchr_inv(&msg, 0, sizeof(msg)))
+		return -EINVAL;
+
+	for (;;) {
+		ret = wait_event_interruptible(l->wait,
+				READ_ONCE(l->pending) ||
+				READ_ONCE(l->orphaned));
+		if (ret)
+			return ret;
+		mutex_lock(&l->lock);
+		if (l->pending)
+			break;
+		mutex_unlock(&l->lock);
+		if (READ_ONCE(l->orphaned))
+			return -ENOENT;
+	}
+
+	list_for_each_entry(req, &l->requests, list) {
+		if (req->state != NOTIF_INIT)
+			continue;
+		msg.id = req->resp.id;
+		msg.pid = task_pid_vnr(req->task);
+		msg.data = *req->data;
+		req->state = NOTIF_SENT;
+		WRITE_ONCE(l->pending, l->pending - 1);
+		break;
+	}
+	mutex_unlock(&l->lock);
+	wake_up_interruptible_poll(&l->wait, POLLOUT | POLLWRNORM);
+
+	if (!copy_to_user(buf, &msg, sizeof(msg)))
+		return 0;
+
+	/* A signal or another receiver's reply may have retired the ID. */
+	mutex_lock(&l->lock);
+	req = find_request(l, msg.id);
+	if (req && req->state == NOTIF_SENT) {
+		req->state = NOTIF_INIT;
+		WRITE_ONCE(l->pending, l->pending + 1);
+		wake_up_interruptible_poll(&l->wait, POLLIN | POLLRDNORM);
+	}
+	mutex_unlock(&l->lock);
+	return -EFAULT;
+}
+
+static long seccomp_notify_ioctl(struct file *file, unsigned int cmd,
+				 unsigned long arg)
+{
+	struct seccomp_listener *l = file->private_data;
+	void __user *buf = (void __user *)arg;
+	struct seccomp_notif_resp resp;
+	struct seccomp_request *req;
+	long ret = -ENOENT;
+
+	switch (cmd) {
+	case SECCOMP_IOCTL_NOTIF_RECV:
+		return seccomp_notify_recv(l, buf);
+	case SECCOMP_IOCTL_NOTIF_SEND:
+		if (copy_from_user(&resp, buf, sizeof(resp)))
+			return -EFAULT;
+		if (resp.flags & ~SECCOMP_USER_NOTIF_FLAG_CONTINUE)
+			return -EINVAL;
+		if (resp.flags && (resp.error || resp.val))
+			return -EINVAL;
+		break;
+	case SECCOMP_IOCTL_NOTIF_ID_VALID:
+	case _IOR(SECCOMP_IOC_MAGIC, 2, __u64): /* original 5.0 encoding */
+		if (copy_from_user(&resp.id, buf, sizeof(resp.id)))
+			return -EFAULT;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	mutex_lock(&l->lock);
+	req = find_request(l, resp.id);
+	if (req && req->state == NOTIF_SENT) {
+		if (cmd == SECCOMP_IOCTL_NOTIF_SEND) {
+			req->resp = resp;
+			req->state = NOTIF_REPLIED;
+			complete(&req->ready);
+		}
+		ret = 0;
+	} else if (req && cmd == SECCOMP_IOCTL_NOTIF_SEND) {
+		ret = -EINPROGRESS;
+	}
+	mutex_unlock(&l->lock);
+	return ret;
+}
+
+static unsigned int seccomp_notify_poll(struct file *file, poll_table *pt)
+{
+	struct seccomp_listener *l = file->private_data;
+	struct seccomp_request *req;
+	unsigned int mask = 0;
+
+	poll_wait(file, &l->wait, pt);
+	mutex_lock(&l->lock);
+	if (l->pending)
+		mask |= POLLIN | POLLRDNORM;
+	list_for_each_entry(req, &l->requests, list) {
+		if (req->state == NOTIF_SENT) {
+			mask |= POLLOUT | POLLWRNORM;
+			break;
+		}
+	}
+	mutex_unlock(&l->lock);
+	if (READ_ONCE(l->orphaned))
+		mask |= POLLHUP;
+	return mask;
+}
+
+static const struct file_operations seccomp_notify_ops = {
+	.release = seccomp_notify_release,
+	.poll = seccomp_notify_poll,
+	.unlocked_ioctl = seccomp_notify_ioctl,
+#ifdef CONFIG_COMPAT
+	.compat_ioctl = seccomp_notify_ioctl,
+#endif
+	.llseek = no_llseek,
+};
+
+static struct file *init_listener(struct seccomp_filter *filter)
+{
+	struct seccomp_listener *l;
+	struct file *file;
+
+	l = kzalloc(sizeof(*l), GFP_KERNEL);
+	if (!l)
+		return ERR_PTR(-ENOMEM);
+	refcount_set(&l->refs, 2);
+	mutex_init(&l->lock);
+	init_waitqueue_head(&l->wait);
+	INIT_LIST_HEAD(&l->requests);
+	l->next_id = get_random_u64();
+	file = anon_inode_getfile("seccomp notify", &seccomp_notify_ops,
+				  l, O_RDWR);
+	if (IS_ERR(file))
+		kfree(l);
+	else
+		filter->listener = l;
+	return file;
+}
 
 /* Limit any path through the tree to 256KB worth of instructions. */
 #define MAX_INSNS_PER_PATH ((1 << 18) / sizeof(struct sock_filter))
@@ -174,14 +431,15 @@ static int seccomp_check_filter(struct sock_filter *filter, unsigned int flen)
 }
 
 /**
- * seccomp_run_filters - evaluates all seccomp filters against @syscall
- * @syscall: number of the current system call
+ * seccomp_run_filters - evaluates all seccomp filters against @sd
+ * @sd: system call data
+ * @match: newest filter returning the winning action
  *
  * Returns valid seccomp BPF response codes.
  */
-static u32 seccomp_run_filters(const struct seccomp_data *sd)
+static u32 seccomp_run_filters(const struct seccomp_data *sd,
+			       struct seccomp_filter **match)
 {
-	struct seccomp_data sd_local;
 	u32 ret = SECCOMP_RET_ALLOW;
 	/* Make sure cross-thread synced filter points somewhere sane. */
 	struct seccomp_filter *f =
@@ -191,11 +449,6 @@ static u32 seccomp_run_filters(const struct seccomp_data *sd)
 	if (unlikely(WARN_ON(f == NULL)))
 		return SECCOMP_RET_KILL;
 
-	if (!sd) {
-		populate_seccomp_data(&sd_local);
-		sd = &sd_local;
-	}
-
 	/*
 	 * All filters in the list are evaluated and the lowest BPF return
 	 * value always takes priority (ignoring the DATA).
@@ -203,8 +456,11 @@ static u32 seccomp_run_filters(const struct seccomp_data *sd)
 	for (; f; f = f->prev) {
 		u32 cur_ret = BPF_PROG_RUN(f->prog, (void *)sd);
 
-		if ((cur_ret & SECCOMP_RET_ACTION) < (ret & SECCOMP_RET_ACTION))
+		if ((cur_ret & SECCOMP_RET_ACTION) <
+		    (ret & SECCOMP_RET_ACTION)) {
+			*match = f;
 			ret = cur_ret;
+		}
 	}
 	return ret;
 }
@@ -442,8 +698,12 @@ static long seccomp_attach_filter(unsigned int flags,
 
 	/* Validate resulting filter length. */
 	total_insns = filter->prog->len;
-	for (walker = current->seccomp.filter; walker; walker = walker->prev)
+	for (walker = current->seccomp.filter; walker; walker = walker->prev) {
+		if (filter->listener && walker->listener &&
+		    !READ_ONCE(walker->listener->closed))
+			return -EBUSY;
 		total_insns += walker->prog->len + 4;  /* 4 instr penalty */
+	}
 	if (total_insns > MAX_INSNS_PER_PATH)
 		return -ENOMEM;
 
@@ -488,6 +748,13 @@ void get_seccomp_filter(struct task_struct *tsk)
 static inline void seccomp_filter_free(struct seccomp_filter *filter)
 {
 	if (filter) {
+		struct seccomp_listener *l = filter->listener;
+
+		if (l) {
+			WRITE_ONCE(l->orphaned, true);
+			wake_up_interruptible_poll(&l->wait, POLLHUP);
+			listener_put(l);
+		}
 		bpf_prog_destroy(filter->prog);
 		kfree(filter);
 	}
@@ -581,6 +848,8 @@ void secure_computing_strict(int this_syscall)
 static int __seccomp_filter(int this_syscall, const struct seccomp_data *sd,
 			    const bool recheck_after_trace)
 {
+	struct seccomp_filter *match = NULL;
+	struct seccomp_data sd_local;
 	u32 filter_ret, action;
 	int data;
 
@@ -590,11 +859,23 @@ static int __seccomp_filter(int this_syscall, const struct seccomp_data *sd,
 	 */
 	rmb();
 
-	filter_ret = seccomp_run_filters(sd);
+	if (!sd) {
+		populate_seccomp_data(&sd_local);
+		sd = &sd_local;
+	}
+	filter_ret = seccomp_run_filters(sd, &match);
 	data = filter_ret & SECCOMP_RET_DATA;
 	action = filter_ret & SECCOMP_RET_ACTION;
 
 	switch (action) {
+	case SECCOMP_RET_USER_NOTIF:
+		/* 4.9 masks bit 31. Keep unknown codes fatal. */
+		if (filter_ret & BIT(31))
+			goto kill;
+		if (seccomp_should_skip(match->listener, sd))
+			goto skip;
+		return 0;
+
 	case SECCOMP_RET_ERRNO:
 		/* Set low-order bits as an errno, capped at MAX_ERRNO. */
 		if (data > MAX_ERRNO)
@@ -658,6 +939,7 @@ static int __seccomp_filter(int this_syscall, const struct seccomp_data *sd,
 
 	case SECCOMP_RET_KILL:
 	default:
+kill:
 #if (defined CONFIG_LOD_SEC) && (!defined CONFIG_SAMSUNG_PRODUCT_SHIP)
 		if (current_is_LOD())
 			printk(KERN_WARNING "LOD SECCOMP blocked syscall No. %d PROC %s PID %d "
@@ -755,23 +1037,45 @@ out:
  *
  * Once current->seccomp.mode is non-zero, it may not be changed.
  *
- * Returns 0 on success or -EINVAL on failure.
+ * Returns a listener fd or zero on success, a tid on TSYNC conflict,
+ * or a negative errno.
  */
 static long seccomp_set_mode_filter(unsigned int flags,
 				    const char __user *filter)
 {
 	const unsigned long seccomp_mode = SECCOMP_MODE_FILTER;
 	struct seccomp_filter *prepared = NULL;
+	struct file *listener = NULL;
+	int fd = -1;
 	long ret = -EINVAL;
 
 	/* Validate flags. */
 	if (flags & ~SECCOMP_FILTER_FLAG_MASK)
 		return -EINVAL;
 
+	/* TSYNC failures can return a positive tid, ambiguous with an fd. */
+	if ((flags & SECCOMP_FILTER_FLAG_TSYNC) &&
+	    (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER))
+		return -EINVAL;
+
 	/* Prepare the new filter before holding any locks. */
 	prepared = seccomp_prepare_user_filter(filter);
 	if (IS_ERR(prepared))
 		return PTR_ERR(prepared);
+
+	if (flags & SECCOMP_FILTER_FLAG_NEW_LISTENER) {
+		fd = get_unused_fd_flags(O_CLOEXEC);
+		if (fd < 0) {
+			ret = fd;
+			goto out_free;
+		}
+		listener = init_listener(prepared);
+		if (IS_ERR(listener)) {
+			put_unused_fd(fd);
+			ret = PTR_ERR(listener);
+			goto out_free;
+		}
+	}
 
 	/*
 	 * Make sure we cannot change seccomp or nnp state via TSYNC
@@ -797,6 +1101,15 @@ out:
 	spin_unlock_irq(&current->sighand->siglock);
 	if (flags & SECCOMP_FILTER_FLAG_TSYNC)
 		mutex_unlock(&current->signal->cred_guard_mutex);
+	if (listener) {
+		if (ret) {
+			put_unused_fd(fd);
+			fput(listener);
+		} else {
+			fd_install(fd, listener);
+			ret = fd;
+		}
+	}
 out_free:
 	seccomp_filter_free(prepared);
 	return ret;
@@ -814,6 +1127,21 @@ static long do_seccomp(unsigned int op, unsigned int flags,
 		       const char __user *uargs)
 {
 	switch (op) {
+#ifdef CONFIG_SECCOMP_FILTER
+	case SECCOMP_GET_NOTIF_SIZES: {
+		const struct seccomp_notif_sizes sizes = {
+			.seccomp_notif = sizeof(struct seccomp_notif),
+			.seccomp_notif_resp = sizeof(struct seccomp_notif_resp),
+			.seccomp_data = sizeof(struct seccomp_data),
+		};
+
+		if (flags)
+			return -EINVAL;
+		if (copy_to_user((void __user *)uargs, &sizes, sizeof(sizes)))
+			return -EFAULT;
+		return 0;
+	}
+#endif
 	case SECCOMP_SET_MODE_STRICT:
 		if (flags != 0 || uargs != NULL)
 			return -EINVAL;

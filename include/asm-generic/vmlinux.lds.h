@@ -129,6 +129,16 @@
 #define BRANCH_PROFILE()
 #endif
 
+#ifdef CONFIG_FUNCTION_ERROR_INJECTION
+#define ERROR_INJECTION_WHITELIST()					\
+	. = ALIGN(8);							\
+	VMLINUX_SYMBOL(__start_error_injection_whitelist) = .;		\
+	KEEP(*(_error_injection_whitelist))				\
+	VMLINUX_SYMBOL(__stop_error_injection_whitelist) = .;
+#else
+#define ERROR_INJECTION_WHITELIST()
+#endif
+
 #ifdef CONFIG_KPROBES
 #define KPROBE_BLACKLIST()	. = ALIGN(8);				      \
 				VMLINUX_SYMBOL(__start_kprobe_blacklist) = .; \
@@ -294,6 +304,7 @@
 		VMLINUX_SYMBOL(__start___tracepoints_ptrs) = .;		\
 		*(__tracepoints_ptrs)	/* Tracepoints: pointer array */\
 		VMLINUX_SYMBOL(__stop___tracepoints_ptrs) = .;		\
+		ERROR_INJECTION_WHITELIST()				\
 		*(__tracepoints_strings)/* Tracepoints: strings */	\
 	}								\
 									\

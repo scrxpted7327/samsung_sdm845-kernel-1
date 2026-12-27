@@ -18,6 +18,8 @@
  */
 
 #include <linux/module.h>
+#include <linux/error-injection.h>
+#include <linux/filter.h>
 #include <linux/uaccess.h>
 
 #include "trace_probe.h"
@@ -32,6 +34,9 @@ struct trace_kprobe {
 	struct kretprobe	rp;	/* Use rp.kp for kprobe use */
 	unsigned long __percpu *nhit;
 	const char		*symbol;	/* symbol name */
+#ifdef CONFIG_BPF_KPROBE_OVERRIDE
+	bool			error_injectable;
+#endif
 	struct trace_probe	tp;
 };
 
@@ -471,9 +476,14 @@ static int __register_trace_kprobe(struct trace_kprobe *tk)
 	else
 		ret = register_kprobe(&tk->rp.kp);
 
-	if (ret == 0)
+	if (ret == 0) {
+#ifdef CONFIG_BPF_KPROBE_OVERRIDE
+		/* A module reload can bind an existing event to a new target. */
+		WRITE_ONCE(tk->error_injectable, !trace_kprobe_is_return(tk) &&
+			   within_error_injection_list((unsigned long)tk->rp.kp.addr));
+#endif
 		tk->tp.flags |= TP_FLAG_REGISTERED;
-	else {
+	} else {
 		pr_warn("Could not insert probe at %s+%lu: %d\n",
 			trace_kprobe_symbol(tk), trace_kprobe_offset(tk), ret);
 		if (ret == -ENOENT && trace_kprobe_is_on_module(tk)) {
@@ -498,6 +508,9 @@ static void __unregister_trace_kprobe(struct trace_kprobe *tk)
 		else
 			unregister_kprobe(&tk->rp.kp);
 		tk->tp.flags &= ~TP_FLAG_REGISTERED;
+#ifdef CONFIG_BPF_KPROBE_OVERRIDE
+		WRITE_ONCE(tk->error_injectable, false);
+#endif
 		/* Cleanup kprobe for reuse */
 		if (tk->rp.kp.symbol_name)
 			tk->rp.kp.addr = NULL;
@@ -1137,8 +1150,18 @@ static int kretprobe_event_define_fields(struct trace_event_call *event_call)
 
 #ifdef CONFIG_PERF_EVENTS
 
+#ifdef CONFIG_BPF_KPROBE_OVERRIDE
+bool trace_kprobe_error_injectable(struct trace_event_call *call)
+{
+	struct trace_kprobe *tk = call->data;
+
+	return (call->flags & TRACE_EVENT_FL_KPROBE) &&
+	       READ_ONCE(tk->error_injectable);
+}
+#endif
+
 /* Kprobe profile handler */
-static void
+static int
 kprobe_perf_func(struct trace_kprobe *tk, struct pt_regs *regs)
 {
 	struct trace_event_call *call = &tk->tp.call;
@@ -1148,12 +1171,27 @@ kprobe_perf_func(struct trace_kprobe *tk, struct pt_regs *regs)
 	int size, __size, dsize;
 	int rctx;
 
-	if (prog && !trace_call_bpf(prog, regs))
-		return;
+	if (prog) {
+		unsigned long orig_ip = instruction_pointer(regs);
+		unsigned int ret;
+
+#ifdef CONFIG_BPF_KPROBE_OVERRIDE
+		if (prog->kprobe_override && !READ_ONCE(tk->error_injectable))
+			return 0;
+#endif
+		ret = trace_call_bpf(prog, regs);
+		/* A redirected PC must skip single-stepping even if filtered. */
+		if (instruction_pointer(regs) != orig_ip) {
+			reset_current_kprobe();
+			return 1;
+		}
+		if (!ret)
+			return 0;
+	}
 
 	head = this_cpu_ptr(call->perf_events);
 	if (hlist_empty(head))
-		return;
+		return 0;
 
 	dsize = __get_data_size(&tk->tp, regs);
 	__size = sizeof(*entry) + tk->tp.size + dsize;
@@ -1162,13 +1200,14 @@ kprobe_perf_func(struct trace_kprobe *tk, struct pt_regs *regs)
 
 	entry = perf_trace_buf_alloc(size, NULL, &rctx);
 	if (!entry)
-		return;
+		return 0;
 
 	entry->ip = (unsigned long)tk->rp.kp.addr;
 	memset(&entry[1], 0, dsize);
 	store_trace_args(sizeof(*entry), &tk->tp, regs, (u8 *)&entry[1], dsize);
 	perf_trace_buf_submit(entry, size, rctx, call->event.type, 1, regs,
 			      head, NULL);
+	return 0;
 }
 NOKPROBE_SYMBOL(kprobe_perf_func);
 
@@ -1252,9 +1291,9 @@ static int kprobe_dispatcher(struct kprobe *kp, struct pt_regs *regs)
 		kprobe_trace_func(tk, regs);
 #ifdef CONFIG_PERF_EVENTS
 	if (tk->tp.flags & TP_FLAG_PROFILE)
-		kprobe_perf_func(tk, regs);
+		return kprobe_perf_func(tk, regs);
 #endif
-	return 0;	/* We don't tweek kernel, so just return 0 */
+	return 0;
 }
 NOKPROBE_SYMBOL(kprobe_dispatcher);
 

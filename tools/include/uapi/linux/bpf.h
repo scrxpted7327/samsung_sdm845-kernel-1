@@ -516,6 +516,9 @@ enum bpf_func_id {
 	 */
 	BPF_FUNC_get_socket_uid,
 
+	/* Skip an error-injectable function and return arg2 to its caller. */
+	BPF_FUNC_override_return = 58,
+
 	__BPF_FUNC_MAX_ID,
 };
 
